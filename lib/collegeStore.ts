@@ -18,7 +18,7 @@
  * mean mutations must be called from a Server Action; nothing else may.
  */
 import "server-only";
-import { unstable_cache, updateTag } from "next/cache";
+import { unstable_cache, unstable_noStore, updateTag } from "next/cache";
 import { getAdminDb } from "./firebaseAdmin";
 import seedJson from "@/data/colleges.json";
 import {
@@ -49,18 +49,16 @@ const bundled: College[] = (seedJson as unknown[]).map(normaliseCollege);
 
 async function read(): Promise<{ colleges: College[]; source: Source }> {
   const db = getAdminDb();
-  if (!db) return { colleges: bundled, source: "bundled" };
+  // Throw rather than return the bundled list: whatever this returns is cached
+  // for the TTL. A build with no Firebase credentials (e.g. Cloudflare's build
+  // step) would otherwise ship the bundled seed as the cached catalogue.
+  if (!db) throw new Error("Firestore is not configured");
 
-  try {
-    const snap = await db.collection(COLLECTION).get();
-    // An empty collection means "not seeded", not "no colleges" — showing the
-    // bundled list beats showing an empty site.
-    if (snap.empty) return { colleges: bundled, source: "bundled" };
-    return { colleges: snap.docs.map((d) => normaliseCollege(d.data())), source: "firestore" };
-  } catch (err) {
-    console.error("Firestore college read failed; using bundled data:", err);
-    return { colleges: bundled, source: "bundled" };
-  }
+  const snap = await db.collection(COLLECTION).get();
+  // An empty collection means "not seeded", not "no colleges" — showing the
+  // bundled list beats showing an empty site.
+  if (snap.empty) return { colleges: bundled, source: "bundled" };
+  return { colleges: snap.docs.map((d) => normaliseCollege(d.data())), source: "firestore" };
 }
 
 const cachedRead = unstable_cache(read, ["colleges:all"], {
@@ -68,13 +66,28 @@ const cachedRead = unstable_cache(read, ["colleges:all"], {
   revalidate: TTL_SECONDS,
 });
 
+/**
+ * The cached read with the fallback outside the cache: a failure stores
+ * nothing, and the page opts out of static rendering so the next request
+ * tries Firestore again instead of serving the bundled list for an hour.
+ */
+async function readOrFallBack(): Promise<{ colleges: College[]; source: Source }> {
+  try {
+    return await cachedRead();
+  } catch (err) {
+    console.error("Firestore college read failed; using bundled data:", err);
+    unstable_noStore();
+    return { colleges: bundled, source: "bundled" };
+  }
+}
+
 export async function getAllColleges(): Promise<College[]> {
-  return (await cachedRead()).colleges;
+  return (await readOrFallBack()).colleges;
 }
 
 /** Which store the current list came from — surfaced in the admin panel. */
 export async function collegesSource(): Promise<Source> {
-  return (await cachedRead()).source;
+  return (await readOrFallBack()).source;
 }
 
 export async function getCollege(slug: string): Promise<College | undefined> {
